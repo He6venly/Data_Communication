@@ -10,7 +10,7 @@
 | [HW3](HW3/Readme.txt) | Fault-Tolerant 협업 Worker Ring | Python | 완료 |
 | [HW4](HW4/README.md) | ASCII Evolution - N-Worker 협업 진화 | Python | 완료 |
 | [HW5](HW5/README.md) | Card Duel League - 10-Player 동시 대전 리그 | Python | 담당·설계 확정, 구현 전 |
-| [HW6](HW6/README.md) | Mini-Torrent - 4-Peer 하이브리드 P2P 파일 공유 | Python | 4:3:3 분업·패키지 설계, 구현 전 |
+| [HW6](HW6/README.md) | Mini-Torrent - 4-Peer 하이브리드 P2P 파일 공유 | Python | 코드·사전 검증 완료, 시연·제출 기록 전 |
 
 각 과제의 설명과 실행 방법은 해당 과제 README를 참고하세요.
 

@@ -6,9 +6,10 @@ import hashlib
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
-from src.common.contracts import FileState, InvalidChunkError, NoChunkError
+from src.common.contracts import FileState, InvalidChunkError, NoChunkError, ShutdownError
 from src.storage.store import FileStore
 
 
@@ -88,6 +89,64 @@ class FileStoreTests(unittest.TestCase):
         new = self.store.reserve("sample.bin", 0)
         self.assertNotEqual(old.serial, new.serial)
         self.store.release(new)
+
+    def test_pause_has_bounded_wait_for_stuck_write(self) -> None:
+        item = self.store._files["sample.bin"]
+        item.committing.add(100)
+        try:
+            with patch("src.storage.store.time.monotonic", side_effect=[0.0, 6.0]):
+                with self.assertRaises(ShutdownError):
+                    self.store.pause()
+        finally:
+            item.committing.clear()
+
+    def test_hash_waits_for_read_without_blocking_snapshot(self) -> None:
+        first = self.store.reserve("sample.bin", 0)
+        self.store.commit(first, b"abcdefgh", "P1")
+        last = self.store.reserve("sample.bin", 1)
+        handle = self.store._files["sample.bin"].handle
+        original_read = handle.read
+        reading, release_read, hashed = threading.Event(), threading.Event(), threading.Event()
+        values, errors = [], []
+
+        def slow_read(offset, size):
+            reading.set()
+            if not release_read.wait(2):
+                raise TimeoutError("읽기 허용 시간 초과")
+            return original_read(offset, size)
+
+        def run(action):
+            try:
+                values.append(action())
+            except Exception as exc:
+                errors.append(exc)
+
+        handle.read = slow_read
+        reader = threading.Thread(target=run, args=(lambda: self.store.read_chunk("sample.bin", 0),))
+        reader.start()
+        self.assertTrue(reading.wait(1))
+        def finish():
+            result = self.store.commit(last, b"ijk", "P1")
+            hashed.set()
+            return result
+        writer = threading.Thread(target=run, args=(finish,))
+        writer.start()
+        # 기존 읽기가 막혀 있어도 상태 조회는 진행되어야 함.
+        observed = threading.Event()
+        probe = threading.Thread(target=lambda: (self.store.snapshot(), observed.set()))
+        probe.start()
+        try:
+            self.assertTrue(observed.wait(1))
+            self.assertFalse(hashed.wait(.05))
+        finally:
+            release_read.set()
+            reader.join(2)
+            writer.join(2)
+            probe.join(2)
+        self.assertFalse(errors)
+        self.assertIn(b"abcdefgh", values)
+        self.assertTrue(hashed.is_set())
+        self.assertEqual(self.store.snapshot().files[0].state, FileState.SEED)
 
     def test_pause_waits_for_write_before_resume(self) -> None:
         """pause는 이미 시작된 디스크 쓰기가 끝난 뒤 반환해 재수신 바이트를 보호한다."""

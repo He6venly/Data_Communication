@@ -11,7 +11,7 @@ import time
 import unittest
 from pathlib import Path
 
-from src.common.contracts import FileState, PeerView
+from src.common.contracts import FileState, PeerView, StoreIOError
 from src.common.transport import Conn
 from src.storage.store import FileStore
 from src.upload.limiter import RateLimiter
@@ -90,10 +90,11 @@ class UploadTests(unittest.TestCase):
         allow_response = threading.Event()
 
         class WaitingLimiter:
-            def take(self, _size: int) -> None:
+            def take(self, _size: int, _cancelled=None) -> bool:
                 limiter_entered.set()
                 if not allow_response.wait(2):
                     raise TimeoutError("테스트 응답 허용 시간 초과")
+                return True
 
         self.server._limiter = WaitingLimiter()
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
@@ -132,6 +133,42 @@ class UploadTests(unittest.TestCase):
         limiter = RateLimiter(1024)
         self.assertEqual(limiter.rate, 1024)
         self.assertEqual(StatusScreen._bar("1000", 4, stalled=True), "#xxx")
+        self.assertEqual(StatusScreen._bar("10110000", 4, stalled=True), "x#xx")
+        self.assertEqual(StatusScreen._bar("10110000", 4), "+#..")
+
+    def test_stop_cancels_slow_upload_wait(self) -> None:
+        """장시간 제한기 대기 중에도 stop이 handler를 즉시 정리한다."""
+        self.server._limiter = RateLimiter(1)
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
+        self.addCleanup(sock.close)
+        conn = Conn(sock)
+        conn.send_line("GET sample.bin 0")
+        deadline = time.monotonic() + 2
+        while self.server._limiter._next_at == 0 and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertGreater(self.server._limiter._next_at, 0)
+        started = time.monotonic()
+        self.server.stop(0)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertFalse(any(t.is_alive() for t in self.server._all_handlers))
+
+    def test_invalid_utf8_keeps_connection_usable(self) -> None:
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
+        self.addCleanup(sock.close)
+        conn = Conn(sock)
+        conn.send_all(b"\xff\nBITMAP sample.bin\n")
+        self.assertEqual(conn.read_line(), "ERR BADCMD")
+        self.assertEqual(conn.read_line(), "BITMAP 2 11")
+
+    def test_upload_io_failure_notifies_peer(self) -> None:
+        def fail(*_args):
+            raise StoreIOError("읽기 실패", operation="read", file="sample.bin")
+        self.store.read_chunk = fail
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
+        self.addCleanup(sock.close)
+        Conn(sock).send_line("GET sample.bin 0")
+        self.assertTrue(self.stopping.wait(1))
+        self.assertIsInstance(self.server.failure, StoreIOError)
 
     def test_status_screen_renders_verifying_as_down(self) -> None:
         """상태 화면에 파일 진행 상태와 최근 이벤트를 표시한다."""

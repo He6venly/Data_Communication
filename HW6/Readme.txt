@@ -93,22 +93,22 @@
   사용 언어            : Python 3.12 이상
   외부 패키지          : 없음. Python 표준 라이브러리만 사용함.
   Tracker 환경         : 외부 VM
-  원격 서비스·리전     :
-  원격 인스턴스 유형   :
-  원격 OS / Python     :
-  로컬 OS / Python     : Windows / Python 3.12.14
-  Tracker 포트         : TCP 6000
+  원격 서비스·리전     : AWS EC2, 서울 ap-northeast-2
+  원격 인스턴스 유형   : t3.micro
+  원격 OS / Python     : Ubuntu 26.04 LTS / Python 3.14.4
+  로컬 OS / Python     : Windows 11 / Python 3.12.14
+  Tracker 포트         : TCP 9500
   Peer 포트            : TCP 7001~7004
   데이터 단위          : 1 KB=1,024 B, 1 MiB=1,048,576 B
 
 
   3.2 실행 준비 및 문법 검사
 
-  (1) 원격 호스트와 로컬 PC에서 제출물의 바깥 src/ 폴더로 이동함.
+  (1) 원격 호스트와 로컬 PC에서 소스의 실행 폴더로 이동함.
       현재 폴더 아래에 src/common·tracker·peer·storage·upload와
       tools가 있어야 함.
-  (2) 두 환경에 배포 키트의 Python 폴더를 배치하고 같은 env를 사용함.
-  (3) 로컬 PC가 원격 Tracker의 TCP 6000에 접속할 수 있게 설정함.
+  (2) 배포 키트 Python 폴더의 같은 env를 양쪽에서 사용함.
+  (3) 로컬 PC가 원격 Tracker의 TCP 9500에 접속할 수 있게 설정함.
 
   [원격 Bash]
   python3 --version
@@ -127,9 +127,9 @@
 
   KIT='hw6_student_kit/Python의 실제 경로'
   RUN=DEV
-  python3 -m src.tracker --env "$KIT/envs/$RUN.json"
+  python3 -m src.tracker --env "$KIT/envs/$RUN.json" 9500
 
-  Tracker는 env의 포트로 접속을 받으며 Peer 네 명이 HELLO하면
+  Tracker는 TCP 9500으로 접속을 받으며 Peer 네 명이 HELLO하면
   START를 기록함.
 
 
@@ -137,22 +137,22 @@
 
   [로컬 PowerShell] Tracker 기동 후 같은 env로 초기화함.
 
-  $kit = 'hw6_student_kit/Python의 실제 경로'
-  $trackerIp = 'Tracker의 공인 IP'
+  $kit = (Resolve-Path '../제공 파일 및 명세 설명/hw6_student_kit/Python').Path
+  $trackerIp = '15.164.226.71'
   $run = 'DEV'
   $envFile = Join-Path $kit "envs/$run.json"
   python "$kit/tools/reset_dirs.py" --env "$envFile"
 
   아래 명령을 각각 별도 터미널에서 실행함.
 
-  python -m src.peer --env "$envFile" --id P1 $trackerIp 6000
-  python -m src.peer --env "$envFile" --id P2 $trackerIp 6000
-  python -m src.peer --env "$envFile" --id P3 $trackerIp 6000
-  python -m src.peer --env "$envFile" --id P4 $trackerIp 6000
+  python -m src.peer --env "$envFile" --id P1 $trackerIp 9500
+  python -m src.peer --env "$envFile" --id P2 $trackerIp 9500
+  python -m src.peer --env "$envFile" --id P3 $trackerIp 9500
+  python -m src.peer --env "$envFile" --id P4 $trackerIp 9500
 
   자동 실행은 다음 명령을 사용함.
 
-  python -m tools.launch_peers --env "$envFile" $trackerIp 6000
+  python -m tools.launch_peers --env "$envFile" $trackerIp 9500
 
   Run         env       정책     crash   파괴
   ----------------------------------------------------------------
@@ -167,12 +167,12 @@
   C3는 같은 env로 정책을 지정하여 두 번 실행함.
 
   $envFile = Join-Path $kit 'envs/C3.json'
-  python -m tools.launch_peers --env "$envFile" --policy random $trackerIp 6000
+  python -m tools.launch_peers --env "$envFile" --policy random $trackerIp 9500
 
   첫 실행의 결과를 보관하고 초기화한 뒤 Tracker를 다시 기동함.
 
   python "$kit/tools/reset_dirs.py" --env "$envFile"
-  python -m tools.launch_peers --env "$envFile" --policy rarest $trackerIp 6000
+  python -m tools.launch_peers --env "$envFile" --policy rarest $trackerIp 9500
 
 
   3.5 종료 확인 및 로그 취합
@@ -181,13 +181,12 @@
   원격의 logs/tracker.jsonl과 report.json을 같은 Run의 로컬
   Peer 로그·결과가 있는 폴더로 복사함.
 
-  python "$kit/tools/verify.py" --env "$envFile"
-  python -m tools.check_run --env "$envFile" --run-dir .
-
-  C3 검사에는 --policy random 또는 --policy rarest를 지정함.
-  결과 수집은 실행한 Run 이름을 지정함.
-
   python -m tools.collect_run --env "$envFile" --kit "$kit" --run-name DEV
+  python -m tools.check_run --env "$envFile" --run-dir runs/DEV
+
+  collect_run이 공식 verify를 실행하고 UTF-8 verify.txt를 저장함.
+  DEV 대신 실행한 Run 이름을 사용함. C3는 C3_random 또는
+  C3_rarest로 수집하고 check_run에 --policy random 또는 rarest를 지정함.
 
   runs/의 해당 Run 폴더에 로그·report·verify·bitmap·lost를 보관함.
 
@@ -255,14 +254,16 @@
   worker / DOWN 예약 시각            공유 DOWN 제한기 Lock
   handler / UP 예약 시각             공유 UP 제한기 Lock
   worker·handler / 파일 상태         저장소·파일별 RLock
-  worker·Main / 쓰기 완료·pause       Condition과 예약 세대
+  worker·handler·Main / I/O 수명      Condition·읽기 참조·예약 세대
   listener·handler / 연결·세대       UploadServer RLock
   로그 생산자 / JSONL·최근 이벤트    EventLog Lock
   화면 / 출력·속도 정보              화면·view Lock
 
   청크를 예약한 뒤 위치 지정 쓰기를 수행하고 bitmap을 공개함.
   Windows는 mmap, Linux는 pread/pwrite를 사용함. 파일 완성 시
-  매핑과 핸들을 닫고 해시를 확인한 뒤 이름을 바꿈.
+  기존 읽기가 끝나면 매핑과 핸들을 닫고 해시·이름 변경을 수행함.
+  파일 읽기·쓰기·준비·해시·결과 저장은 상태 잠금 밖에서 수행함.
+  준비·읽기·쓰기 종료 대기는 timeout으로 제한함.
 
 
 6. 청크 선택 및 속도 제한
@@ -274,11 +275,13 @@
 
   청크를 가진 소스 중 진행 중인 요청이 per_peer_max 미만인 상대를
   고름. 요청 수가 가장 적은 상대를 우선하고 동률은 무작위로 정함.
+  청크 선택 난수와 소스 선택 난수를 분리해 policy_seed는 청크에만 사용함.
   연속 실패가 fail_limit에 도달하면 ban_sec 동안 해당 소스를 제외함.
 
   UP·DOWN은 각각 Peer 전체가 공유하는 제한기 하나를 사용함.
   청크의 실제 길이로 다음 전송 시각을 예약하고 Lock 밖에서 대기함.
   DOWN은 GET 전에, UP은 DATA 송신 전에 적용함.
+  crash·종료 때 제한기 대기를 취소하고 복귀 때 취소된 예약을 비움.
   BITMAP·REPORT·heartbeat는 데이터 속도 제한에서 제외함.
 
   파일 전체를 받으면 SHA-256을 확인하고 성공한 파일을 REGISTER함.
@@ -292,8 +295,8 @@
   7.1 crash와 복귀
 
   Tracker는 HEARTBEAT 응답으로 CMD DISCONNECT sec를 전달함.
-  Peer는 신규 요청을 막고 저장소의 예약 세대를 올림. 진행 중 쓰기가
-  끝나면 연결을 닫고 지정 시간 동안 네트워크 송신을 멈춤.
+  Peer는 신규 요청과 연결을 먼저 닫고 저장소의 예약 세대를 올림.
+  진행 중 쓰기를 정리하고 지정 시간 동안 네트워크 송신을 멈춤.
 
   복귀 때 저장소와 업로드 서버를 열고 HELLO·REGISTER·HAVE를
   다시 수행함. 명단과 bitmap 갱신 뒤 REJOIN을 기록하고 이어받음.
@@ -342,6 +345,7 @@
   - 전체 진행률 : 원본 제외 보유 청크 합 / progress_total_chunks.
   - 전체 평균 속도 : 누적 송수신 바이트 / 실행 시간 / 1,024.
   - 수신 구간 평균 : RECV 청크 길이 합 / (마지막 RECV - 첫 RECV).
+  - 송신 구간 평균 : 타 Peer의 RECV.src가 나인 기록으로 같은 방법을 적용함.
   - 출처 분포 : COMPLETE.sources 또는 RECV.src를 송수신자별로 집계함.
   - T_rep : 원본 제외 fresh live bitmap OR가 모두 1이 된 첫 관측 시각.
   - p_rep : 모든 파일의 복제가 관측되었을 때 전체 진행률.

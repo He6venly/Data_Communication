@@ -57,6 +57,8 @@ class UploadServer:
         self._started = False
         self._stopped = False
         self._generation = 0
+        self._cancelled = threading.Event()
+        self.failure: Exception | None = None
 
     def _bind_locked(self) -> None:
         """새 listener를 bind하고 현재 연결 세대의 accept 스레드를 시작한다."""
@@ -70,6 +72,8 @@ class UploadServer:
             listener.close()
             raise
         self._generation += 1
+        self._cancelled = threading.Event()
+        self._limiter.reset()
         generation = self._generation
         self._listener = listener
         self._online = True
@@ -108,6 +112,7 @@ class UploadServer:
             if not self._online:
                 return
             self._online = False
+            self._cancelled.set()
             self._generation += 1
             listener, self._listener = self._listener, None
             if listener is not None:
@@ -171,7 +176,12 @@ class UploadServer:
         self, conn: Conn, sock: socket.socket, generation: int, data: bytes, *, payload_size: int = 0
     ) -> None:
         """본문 속도를 예약한 뒤 세대가 유효할 때만 연결로 응답한다."""
-        self._limiter.take(payload_size)
+        with self._lock:
+            if not self._is_current(generation):
+                raise OfflineError("이전 연결 세대임")
+            cancelled = self._cancelled
+        if not self._limiter.take(payload_size, cancelled):
+            raise OfflineError("업로드 대기가 취소됨")
         if not self._is_current(generation):
             raise OfflineError("Peer가 오프라인 상태임")
         conn.send_all(data)
@@ -181,7 +191,11 @@ class UploadServer:
         conn = Conn(sock)
         try:
             while self._can_start_request(generation):
-                line = conn.read_line()
+                try:
+                    line = conn.read_line()
+                except UnicodeError:
+                    self._respond(conn, sock, generation, b"ERR BADCMD\n")
+                    continue
                 if not self._can_start_request(generation):
                     break
                 fields = line.split()
@@ -223,8 +237,10 @@ class UploadServer:
         except (OfflineError, ConnectionError, TimeoutError, OSError):
             pass
         except StoreIOError as exc:
-            self.emit("ERROR", kind="local_io", operation=exc.operation, file=exc.file, message=str(exc))
-            raise
+            with self._lock:
+                if self.failure is None:
+                    self.failure = exc
+            self.stopping.set()
         finally:
             conn.close()
             with self._lock:
@@ -254,6 +270,7 @@ class UploadServer:
         with self._lock:
             # listener는 닫았지만 유예 중 기존 연결은 현재 세대로 응답할 수 있게 둔다.
             self._online = False
+            self._cancelled.set()
             self._generation += 1
             self._close_connections_locked()
             threads = list(self._all_handlers)

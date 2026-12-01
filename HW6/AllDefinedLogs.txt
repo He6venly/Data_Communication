@@ -120,7 +120,7 @@
 ----------------------------------------------------------------
 
   START
-    env: 읽은 env 경로. policy: 실제 적용한 random 또는 rarest.
+    env: 읽은 env의 name. policy: 실제 적용한 random 또는 rarest.
     up_kbps, down_kbps: env의 방향별 속도 한도, KB/s.
     run, seed, description: env의 실행 식별·설명.
     rng_seed: policy_seed + Peer 번호. tracker: 실제 접속 host:port.

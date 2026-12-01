@@ -13,6 +13,7 @@ class Selection:
         self.lock = Lock()
         self.policy = policy
         self.rng = Random(seed)
+        self.source_rng = Random()
         self.limit = env["download"]["per_peer_max"]
         self.fail_limit = env["timing"]["fail_limit"]
         self.ban_sec = env["timing"]["ban_sec"]
@@ -66,15 +67,25 @@ class Selection:
             if self.policy == "rarest":
                 self.rng.shuffle(candidates)
                 candidates.sort(key=lambda candidate: candidate[0])
-            for _, name, idx, ready in candidates:
-                token = store.reserve(name, idx)
-                if token is None:
-                    continue
-                least = min(self.inflight[pid] for pid, _ in ready)
-                pid, address = self.rng.choice([item for item in ready if self.inflight[item[0]] == least])
-                self.inflight[pid] += 1
+        # 저장소와 선택 잠금을 겹치지 않고, 예약 뒤 소스의 현재 상태를 재검사한다.
+        for _, name, idx, _ in candidates:
+            token = store.reserve(name, idx)
+            if token is None:
+                continue
+            with self.lock:
+                now = monotonic()
+                ready = [(pid, endpoint) for (file, pid), (endpoint, bits) in self.remote.items()
+                         if file == name and bits[idx] == "1" and self.banned.get(pid, 0) <= now
+                         and self.inflight[pid] < self.limit]
+                if ready:
+                    least = min(self.inflight[pid] for pid, _ in ready)
+                    pid, address = self.source_rng.choice(
+                        [item for item in ready if self.inflight[item[0]] == least])
+                    self.inflight[pid] += 1
+            if ready:
                 f = files[name]
                 return token, pid, address, min(f.chunk_size, f.size-idx*f.chunk_size)
+            store.release(token)
         return None
 
     def has_source(self, file):

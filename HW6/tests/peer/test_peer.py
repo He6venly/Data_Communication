@@ -234,6 +234,38 @@ class PeerTests(unittest.TestCase):
         selection.update("data", "P1", ("127.0.0.1", 7001), "11")
         self.assertIsNone(selection.choose(store))
 
+    def test_source_selection_does_not_hold_lock_during_store_reserve(self):
+        selection = Selection(config(), "random", 10)
+        store = Store()
+        store.prepare_download("data")
+        original_reserve = store.reserve
+        def reserve(file, idx):
+            self.assertFalse(selection.lock.locked())
+            return original_reserve(file, idx)
+        store.reserve = reserve
+        selection.update("data", "P1", ("127.0.0.1", 7001), "11")
+        task = selection.choose(store)
+        self.assertIsNotNone(task)
+        store.release(task[0])
+        selection.finish("data", task[1], None)
+
+    def test_chunk_seed_is_independent_of_source_tie_breaks(self):
+        picks = []
+        for holders in (1, 3):
+            selection = Selection(config(), "rarest", 10)
+            store = Store()
+            store.prepare_download("data")
+            for i in range(holders):
+                selection.update("data", f"P{i+1}", ("127.0.0.1", 7001+i), "11")
+            order = []
+            for _ in range(12):
+                token, pid, _, _ = selection.choose(store)
+                order.append(token.idx)
+                store.release(token)
+                selection.finish("data", pid, None)
+            picks.append(order)
+        self.assertEqual(picks[0], picks[1])
+
     def run_peer(self, env, address):
         store, upload = Store(), Upload()
         with TemporaryDirectory() as directory:

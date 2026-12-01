@@ -40,7 +40,15 @@ class PositionalFile:
         if self._fd is None:
             raise ValueError("파일이 닫혀 있음")
         if hasattr(os, "pread"):
-            return os.pread(self._fd, length, offset)
+            blocks = []
+            have = 0
+            while have < length:
+                block = os.pread(self._fd, length - have, offset + have)
+                if not block:
+                    break
+                blocks.append(block)
+                have += len(block)
+            return b"".join(blocks)
         os.lseek(self._fd, offset, os.SEEK_SET)
         return os.read(self._fd, length)
 
@@ -54,7 +62,12 @@ class PositionalFile:
         if self._fd is None:
             raise ValueError("파일이 닫혀 있음")
         if hasattr(os, "pwrite"):
-            written = os.pwrite(self._fd, data, offset)
+            written = 0
+            while written < len(data):
+                count = os.pwrite(self._fd, data[written:], offset + written)
+                if count <= 0:
+                    raise OSError("위치 쓰기가 진행되지 않음")
+                written += count
         else:
             os.lseek(self._fd, offset, os.SEEK_SET)
             written = os.write(self._fd, data)
