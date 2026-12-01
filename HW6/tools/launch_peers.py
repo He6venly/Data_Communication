@@ -6,6 +6,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -50,21 +51,33 @@ def main(argv: list[str] | None = None) -> int:
             command.extend((args.tracker_ip, str(args.port)))
             process = subprocess.Popen(command, stdout=subprocess.DEVNULL)
             processes.append((str(peer["id"]), process))
-        codes = {peer_id: process.wait() for peer_id, process in processes}
+        timing = env.get("timing", {})
+        deadline = time.monotonic() + sum(float(timing.get(k, default)) for k, default in
+            (("deadline_sec", 900), ("tracker_lost_sec", 30), ("dead_sec", 20))) + 30
+        codes = {peer_id: process.wait(timeout=max(.1, deadline-time.monotonic()))
+                 for peer_id, process in processes}
     except KeyboardInterrupt:
         for _, process in processes:
             if process.poll() is None:
                 process.terminate()
         for _, process in processes:
-            process.wait()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
         return 1
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"Peer를 실행하지 못함: {exc}", file=sys.stderr)
         for _, process in processes:
             if process.poll() is None:
                 process.terminate()
         for _, process in processes:
-            process.wait()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
         return 1
 
     # destroy 희생자는 3, 생존자는 0일 때만 묶음 실행을 성공으로 본다.

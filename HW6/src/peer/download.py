@@ -25,6 +25,10 @@ class DownLimiter:
         self.lock = Lock()
         self.next_at = 0.0
 
+    def reset(self):
+        with self.lock:
+            self.next_at = 0.0
+
     def take(self, size, cancelled):
         """실제 청크 길이만큼 시간이 지나야 GET을 보낼 수 있음."""
         with self.lock:
@@ -58,6 +62,7 @@ class DownloadPool:
     def enable(self):
         """새 다운로드 요청에 사용할 취소 신호를 바꿈."""
         with self.lock:
+            self.limiter.reset()
             self.cancelled = Event()
 
     def disable(self):

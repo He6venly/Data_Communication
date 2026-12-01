@@ -52,6 +52,8 @@ class StatusScreen:
             segment = bitmap[lo:hi]
             if segment and all(bit == "1" for bit in segment):
                 symbols.append("#")
+            elif stalled and "0" in segment:
+                symbols.append("x")
             elif "1" in segment:
                 symbols.append("+")
             else:

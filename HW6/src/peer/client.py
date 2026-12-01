@@ -143,6 +143,9 @@ class Peer:
         self.online = True
         self._start_control()
         while not self.interrupted.is_set():
+            failure = getattr(self.upload, "failure", None)
+            if failure is not None:
+                raise failure
             try:
                 outcome = self.outcomes.get(timeout=0.1)
             except Empty:
@@ -174,10 +177,10 @@ class Peer:
             self._join(self.control_thread)
             self.online = False
             self.pool.cancel()
-            self.store.pause()
             self.upload.offline()
             self.pool.disable()
             self.link.close()
+            self.store.pause()
             self.log.event("CRASH", sec=fields[0])
             if self.interrupted.wait(fields[0]):
                 break
@@ -202,7 +205,7 @@ class Peer:
 
     def run(self):
         """업로드·worker·control을 정리한 뒤 결과와 마지막 EXIT를 기록함."""
-        self.log.event("START", env=str(self.args.env), policy=self.args.policy,
+        self.log.event("START", env=self.env.get("name", str(self.args.env)), policy=self.args.policy,
                        up_kbps=self.peer["up_kbps"], down_kbps=self.peer["down_kbps"],
                        run=self.env["run"], seed=self.env["seed"], description=self.env["description"],
                        rng_seed=self.rng_seed, tracker=f"{self.args.host}:{self.args.port}")

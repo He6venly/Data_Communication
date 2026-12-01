@@ -24,6 +24,7 @@ from src.common.contracts import (
     OfflineError,
     Reservation,
     StoreIOError,
+    ShutdownError,
     StoreSnapshot,
 )
 from .positional import PositionalFile
@@ -53,6 +54,8 @@ class _File:
     hash_failures: int = 0
     reserved_sources: dict[int, Reservation] = field(default_factory=dict)
     committing: set[int] = field(default_factory=set)
+    readers: int = 0
+    preparing: bool = False
 
     @property
     def nchunks(self) -> int:
@@ -79,6 +82,8 @@ class FileStore:
         self._generation = 0
         self._paused = False
         self._initialized = False
+        self._initializing = False
+        self._finalizing = False
         self._finalized = False
         self._serial = 0
         self._writes_done = threading.Condition(self._lock)
@@ -118,7 +123,7 @@ class FileStore:
 
     def _require_initialized(self) -> None:
         """초기화 전이나 최종 종료 뒤의 상태 변경 요청을 거부한다."""
-        if not self._initialized or self._finalized:
+        if not self._initialized or self._finalized or self._finalizing:
             raise LifecycleError("FileStore가 초기화되지 않았거나 이미 종료됨")
 
     @staticmethod
@@ -134,43 +139,40 @@ class FileStore:
         return digest.hexdigest()
 
     def initialize(self) -> None:
-        """원본 파일의 크기·해시를 확인하고 원본 청크만 보유 처리한다."""
+        """초기화 중에는 접근을 막고 원본 검사는 상태 잠금 밖에서 수행한다."""
         with self._lock:
-            if self._finalized:
-                raise LifecycleError("종료된 FileStore를 다시 초기화할 수 없음")
+            if self._finalized or self._initializing:
+                raise LifecycleError("초기화할 수 없는 FileStore")
             if self._initialized:
                 return
-            opened: list[_File] = []
-            try:
-                self._peer_dir.mkdir(parents=True, exist_ok=True)
-                for file in self._files.values():
-                    file.bitmap = [False] * file.nchunks
-                    file.in_progress.clear()
-                    file.prepared = False
-                    file.state = FileState.DOWN
-                    if file.origin == self.peer_id:
-                        if not file.path.is_file() or file.path.stat().st_size != file.size:
-                            raise ConfigurationError(f"원본 파일 크기 오류: {file.name}")
-                        if self._hash(file.path) != file.sha256:
-                            raise ConfigurationError(f"원본 SHA-256 오류: {file.name}")
-                        file.handle = PositionalFile(file.path, writable=False)
-                        opened.append(file)
-                        file.bitmap = [True] * file.nchunks
-                        file.prepared = True
-                        file.state = FileState.SEED
+            self._initializing = True
+        opened = []
+        try:
+            self._peer_dir.mkdir(parents=True, exist_ok=True)
+            for item in self._files.values():
+                item.bitmap = [False] * item.nchunks
+                if item.origin == self.peer_id:
+                    if not item.path.is_file() or item.path.stat().st_size != item.size:
+                        raise ConfigurationError(f"원본 파일 크기 오류: {item.name}")
+                    if self._hash(item.path) != item.sha256:
+                        raise ConfigurationError(f"원본 SHA-256 오류: {item.name}")
+                    item.handle = PositionalFile(item.path, writable=False)
+                    opened.append(item)
+                    item.bitmap = [True] * item.nchunks
+                    item.prepared = True
+                    item.state = FileState.SEED
+            with self._lock:
                 self._initialized = True
-            except ConfigurationError:
-                for file in opened:
-                    if file.handle:
-                        file.handle.close()
-                        file.handle = None
+        except (ConfigurationError, OSError) as exc:
+            for item in opened:
+                item.handle.close()
+                item.handle = None
+            if isinstance(exc, ConfigurationError):
                 raise
-            except OSError as exc:
-                for file in opened:
-                    if file.handle:
-                        file.handle.close()
-                        file.handle = None
-                raise StoreIOError(str(exc), operation="initialize") from exc
+            raise StoreIOError(str(exc), operation="initialize") from exc
+        finally:
+            with self._lock:
+                self._initializing = False
 
     def _snapshot_file(self, file: _File) -> FileSnapshot:
         """내부의 가변 상태를 읽기 전용 FileSnapshot으로 복사한다."""
@@ -222,31 +224,44 @@ class FileStore:
             return self._snapshot_locked()
 
     def prepare_download(self, file: str) -> FileSnapshot:
-        """받을 파일의 전체 크기 .part를 준비하고 bitmap을 0으로 초기화한다."""
-        with self._lock:
+        """중복 준비를 막고 .part 생성·크기 조정은 상태 잠금 밖에서 수행한다."""
+        with self._writes_done:
             self._require_initialized()
             item = self._files.get(file)
             if item is None:
                 raise NoFileError(f"알 수 없는 파일: {file}", file=file)
+            deadline = time.monotonic() + 5.0
+            while item.preparing:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ShutdownError("파일 준비 대기 시간 초과", operation="prepare", file=file)
+                self._writes_done.wait(min(0.1, remaining))
+                self._require_initialized()
             with item.lock:
                 if item.prepared or item.state == FileState.SEED:
                     return self._snapshot_file(item)
-                try:
-                    item.path.parent.mkdir(parents=True, exist_ok=True)
-                    part_path = item.path.with_name(item.path.name + ".part")
-                    if not part_path.exists():
-                        with part_path.open("wb") as stream:
-                            stream.truncate(item.size)
-                    elif part_path.stat().st_size != item.size:
-                        with part_path.open("r+b") as stream:
-                            stream.truncate(item.size)
-                    item.handle = PositionalFile(part_path, writable=True, size=item.size)
-                    item.bitmap = [False] * item.nchunks
-                    item.prepared = True
-                    item.state = FileState.DOWN
-                    return self._snapshot_file(item)
-                except OSError as exc:
-                    raise StoreIOError(str(exc), operation="prepare", file=file) from exc
+                item.preparing = True
+        handle = None
+        try:
+            item.path.parent.mkdir(parents=True, exist_ok=True)
+            part = item.path.with_name(item.path.name + ".part")
+            with part.open("wb") as stream:
+                stream.truncate(item.size)
+            handle = PositionalFile(part, writable=True, size=item.size)
+            with self._lock, item.lock:
+                item.handle = handle
+                item.bitmap = [False] * item.nchunks
+                item.prepared = True
+                item.state = FileState.DOWN
+                return self._snapshot_file(item)
+        except OSError as exc:
+            if handle is not None:
+                handle.close()
+            raise StoreIOError(str(exc), operation="prepare", file=file) from exc
+        finally:
+            with self._writes_done, item.lock:
+                item.preparing = False
+                self._writes_done.notify_all()
 
     def reserve(self, file: str, idx: int) -> Reservation | None:
         """보유·진행 중 청크를 건너뛰고 새 작업을 세대 토큰으로 예약한다."""
@@ -352,12 +367,12 @@ class FileStore:
                     complete_now = True
                 result = CommitResult(accepted=True, state=item.state, complete_now=False, reason=None)
         if complete_now:
-            with item.lock:
-                try:
-                    complete_now, elapsed, ev_corrupt = self._verify_complete(item)
-                    ev_hash = {"file": item.name, "ok": complete_now, "sec": elapsed}
-                except StoreIOError as exc:
-                    verify_error = exc
+            try:
+                complete_now, elapsed, ev_corrupt = self._verify_complete(item)
+                ev_hash = {"file": item.name, "ok": complete_now, "sec": elapsed}
+            except StoreIOError as exc:
+                verify_error = exc
+            with self._lock, item.lock:
                 result = CommitResult(accepted=True, state=item.state, complete_now=complete_now, reason=None)
         self._emit("RECV", **ev_recv)
         if ev_hash is not None:
@@ -369,41 +384,58 @@ class FileStore:
         return result
 
     def _verify_complete(self, item: _File) -> tuple[bool, float, dict[str, Any] | None]:
-        """완성 파일의 해시를 비교해 SEED 전환 또는 재수신 상태를 결정한다."""
-        part_path = item.path.with_name(item.path.name + ".part")
+        """기존 업로드 읽기를 마친 뒤 잠금 밖에서 해시·rename을 수행한다."""
         started = time.monotonic()
-        corrupt_event: dict[str, Any] | None = None
+        handle = None
         try:
-            if item.handle is not None:
-                item.handle.flush()
-                item.handle.close()
-                item.handle = None
-            actual = self._hash(part_path)
-            if actual == item.sha256:
-                os.replace(part_path, item.path)
-                item.handle = PositionalFile(item.path, writable=False)
-                item.state = FileState.SEED
-                item.hash_failures = 0
-                return True, time.monotonic() - started, None
-            item.hash_failures += 1
-            item.bitmap = [False] * item.nchunks
-            item.in_progress.clear()
-            item.sources.clear()
-            item.state = FileState.DOWN if item.hash_failures < 2 else FileState.FAILED
-            if item.hash_failures < 2:
-                with part_path.open("wb") as stream:
-                    stream.truncate(item.size)
-                item.handle = PositionalFile(part_path, writable=True, size=item.size)
-                corrupt_event = {"file": item.name, "action": "redownload", "tries": item.hash_failures}
+            with self._writes_done:
+                deadline = time.monotonic() + 5.0
+                while item.readers:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ShutdownError("업로드 읽기 종료 대기 시간 초과", operation="hash", file=item.name)
+                    self._writes_done.wait(min(0.1, remaining))
+                with item.lock:
+                    old, item.handle = item.handle, None
+            if old is not None:
+                old.flush()
+                old.close()
+            part = item.path.with_name(item.path.name + ".part")
+            ok = self._hash(part) == item.sha256
+            if ok:
+                os.replace(part, item.path)
+                handle = PositionalFile(item.path, writable=False)
             else:
-                corrupt = item.path.with_name(item.path.name + ".corrupt")
-                if part_path.exists():
-                    os.replace(part_path, corrupt)
-                corrupt_event = {"file": item.name, "action": "give_up", "tries": item.hash_failures}
-            return False, time.monotonic() - started, corrupt_event
-        except OSError as exc:
-            item.state = FileState.FAILED
+                tries = item.hash_failures + 1
+                if tries < 2:
+                    with part.open("wb") as stream:
+                        stream.truncate(item.size)
+                    handle = PositionalFile(part, writable=True, size=item.size)
+                else:
+                    os.replace(part, item.path.with_name(item.path.name + ".corrupt"))
+            with self._lock, item.lock:
+                item.handle = handle
+                if ok:
+                    item.state = FileState.SEED
+                    item.hash_failures = 0
+                    event = None
+                else:
+                    item.hash_failures = tries
+                    item.bitmap = [False] * item.nchunks
+                    item.in_progress.clear()
+                    item.sources.clear()
+                    item.state = FileState.DOWN if tries < 2 else FileState.FAILED
+                    event = {"file": item.name, "action": "redownload" if tries < 2 else "give_up", "tries": tries}
+            return ok, time.monotonic() - started, event
+        except (OSError, ShutdownError) as exc:
+            with self._lock, item.lock:
+                item.state = FileState.FAILED
+            if isinstance(exc, ShutdownError):
+                raise
             raise StoreIOError(str(exc), operation="hash", file=item.name) from exc
+        finally:
+            with self._writes_done:
+                self._writes_done.notify_all()
 
     def release(self, token: Reservation) -> None:
         """워커 종료 시 미완료 예약을 안전하게 풀어 다시 선택할 수 있게 한다."""
@@ -420,7 +452,7 @@ class FileStore:
                     self._released.add(token.serial)
 
     def read_chunk(self, file: str, idx: int) -> bytes:
-        """bitmap에 공개된 청크만 정확한 길이로 읽어 업로드에 전달한다."""
+        """읽기 참조를 확보한 뒤 잠금 밖에서 읽어 핸들 교체와의 경쟁을 막는다."""
         if type(idx) is not int:
             raise TypeError("idx는 int여야 함")
         with self._lock:
@@ -430,18 +462,24 @@ class FileStore:
                 raise NoFileError(f"알 수 없는 파일: {file}", file=file)
             if self._paused:
                 raise OfflineError("Peer가 오프라인 상태임", file=file)
-        with item.lock:
-            if idx < 0 or idx >= item.nchunks:
-                raise InvalidChunkError(f"잘못된 청크 번호: {idx}", file=file)
-            if not item.prepared or item.state == FileState.VERIFYING or not item.bitmap[idx] or item.handle is None:
-                raise NoChunkError("청크를 보유하지 않음", file=file)
-            try:
-                data = item.handle.read(idx * item.chunk_size, item.chunk_len(idx))
-            except OSError as exc:
-                raise StoreIOError(str(exc), operation="read", file=file) from exc
-            if len(data) != item.chunk_len(idx):
-                raise StoreIOError("파일에서 짧은 청크를 읽음", operation="read", file=file)
+            with item.lock:
+                if idx < 0 or idx >= item.nchunks:
+                    raise InvalidChunkError(f"잘못된 청크 번호: {idx}", file=file)
+                if not item.prepared or item.state == FileState.VERIFYING or not item.bitmap[idx] or item.handle is None:
+                    raise NoChunkError("청크를 보유하지 않음", file=file)
+                item.readers += 1
+                handle, length = item.handle, item.chunk_len(idx)
+        try:
+            data = handle.read(idx * item.chunk_size, length)
+            if len(data) != length:
+                raise OSError("파일에서 짧은 청크를 읽음")
             return data
+        except OSError as exc:
+            raise StoreIOError(str(exc), operation="read", file=file) from exc
+        finally:
+            with self._writes_done, item.lock:
+                item.readers -= 1
+                self._writes_done.notify_all()
 
     def record_sent(self, file: str, idx: int, size: int) -> None:
         """전체 DATA 송신이 끝난 뒤에만 파일별 전송 횟수와 바이트를 누적한다."""
@@ -479,17 +517,21 @@ class FileStore:
         """진행 중 위치 쓰기가 끝날 때까지 기다린 뒤 기존 예약을 무효화한다."""
         with self._lock:
             self._require_initialized()
-            if self._paused:
-                return
-            self._paused = True
-            self._generation += 1
+            if not self._paused:
+                self._paused = True
+                self._generation += 1
             for item in self._files.values():
                 with item.lock:
                     item.in_progress.clear()
                     item.reserved_sources.clear()
             # commit의 파일 쓰기는 저장소 잠금 밖에서 진행되므로 완료 통지를 기다린다.
-            while any(item.committing for item in self._files.values()):
-                self._writes_done.wait()
+            deadline = time.monotonic() + 5.0
+            while any(item.committing or item.preparing or item.state == FileState.VERIFYING
+                      for item in self._files.values()):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ShutdownError("저장소 I/O 종료 대기 시간 초과", operation="pause")
+                self._writes_done.wait(min(0.1, remaining))
 
     def resume(self) -> None:
         """중단된 Peer를 새 세대로 열고 기존 bitmap과 통계는 유지한다."""
@@ -500,57 +542,58 @@ class FileStore:
             self._paused = False
 
     def finalize(self) -> StoreSnapshot:
-        """누락 청크를 0으로 정리하고 bitmap·lost·incomplete 결과를 저장한다."""
+        """접근을 차단하고 잠금 밖에서 데이터·bitmap·lost 결과를 저장한다."""
         with self._lock:
             if self._finalized:
-                assert self._final_snapshot is not None
                 return self._final_snapshot
             self._require_initialized()
-            self._paused = True
+        self.pause()
+        with self._writes_done:
+            deadline = time.monotonic() + 5.0
+            while any(item.readers for item in self._files.values()):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ShutdownError("읽기 종료 대기 시간 초과", operation="finalize")
+                self._writes_done.wait(min(0.1, remaining))
+            self._finalizing = True
+        try:
             for item in self._files.values():
-                with item.lock:
-                    if item.origin != self.peer_id and item.state != FileState.SEED:
-                        if not item.prepared and item.state != FileState.FAILED:
-                            self.prepare_download(item.name)
-                        part_path = item.path.with_name(item.path.name + ".part")
-                        if item.state != FileState.FAILED and not part_path.exists():
-                            with part_path.open("wb") as stream:
+                with self._lock, item.lock:
+                    handle, item.handle = item.handle, None
+                    bitmap = "".join("1" if bit else "0" for bit in item.bitmap)
+                    path, state = item.path, item.state
+                try:
+                    if handle is not None:
+                        handle.flush()
+                        handle.close()
+                    if item.origin != self.peer_id and state not in (FileState.SEED, FileState.FAILED):
+                        part = path.with_name(path.name + ".part")
+                        if not part.exists():
+                            with part.open("wb") as stream:
                                 stream.truncate(item.size)
-                            item.bitmap = [False] * item.nchunks
-                            item.state = FileState.DOWN
-                            item.handle = PositionalFile(part_path, writable=True, size=item.size)
-                        if item.handle is not None:
-                            try:
-                                item.handle.flush()
-                                item.handle.close()
-                            except OSError as exc:
-                                raise StoreIOError(str(exc), operation="finalize", file=item.name) from exc
-                            item.handle = None
-                        missing = [i for i, have in enumerate(item.bitmap) if not have]
-                        try:
-                            if missing and part_path.exists() and item.state != FileState.FAILED:
-                                with part_path.open("r+b") as stream:
-                                    zero = bytes(min(item.chunk_size, 1024 * 1024))
-                                    for idx in missing:
-                                        length = item.chunk_len(idx)
-                                        stream.seek(idx * item.chunk_size)
-                                        stream.write(zero[:length])
-                            if part_path.exists() and item.state != FileState.FAILED:
-                                incomplete = item.path.with_name(item.path.name + ".incomplete")
-                                os.replace(part_path, incomplete)
-                                item.path = incomplete
-                            sidecar = item.path.with_name(item.path.name.removesuffix(".incomplete"))
-                            save_results(sidecar, "".join("1" if bit else "0" for bit in item.bitmap))
-                        except OSError as exc:
-                            raise StoreIOError(str(exc), operation="finalize", file=item.name) from exc
-                    if item.handle is not None:
-                        try:
-                            item.handle.close()
-                        except OSError as exc:
-                            raise StoreIOError(str(exc), operation="finalize", file=item.name) from exc
-                        item.handle = None
-                    if item.origin == self.peer_id or item.state == FileState.SEED:
-                        save_results(item.path, "".join("1" if bit else "0" for bit in item.bitmap))
-            self._finalized = True
-            self._final_snapshot = self._snapshot_locked()
-            return self._final_snapshot
+                            bitmap = "0" * item.nchunks
+                        with part.open("r+b") as stream:
+                            zero = bytes(min(item.chunk_size, 1024 * 1024))
+                            for idx, bit in enumerate(bitmap):
+                                if bit == "0":
+                                    stream.seek(idx * item.chunk_size)
+                                    remaining = item.chunk_len(idx)
+                                    while remaining:
+                                        block = zero[:remaining]
+                                        stream.write(block)
+                                        remaining -= len(block)
+                        incomplete = path.with_name(path.name + ".incomplete")
+                        os.replace(part, incomplete)
+                        with self._lock, item.lock:
+                            item.path = incomplete
+                            item.bitmap = [bit == "1" for bit in bitmap]
+                    save_results(path, bitmap)
+                except OSError as exc:
+                    raise StoreIOError(str(exc), operation="finalize", file=item.name) from exc
+            with self._lock:
+                self._finalized = True
+                self._final_snapshot = self._snapshot_locked()
+                return self._final_snapshot
+        finally:
+            with self._lock:
+                self._finalizing = False

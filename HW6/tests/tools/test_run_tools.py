@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -94,7 +95,7 @@ class RunToolTests(unittest.TestCase):
         env = sample_env()
 
         class FakeProcess:
-            def wait(self) -> int:
+            def wait(self, timeout=None) -> int:
                 return 0
 
         with tempfile.TemporaryDirectory(prefix="hw6-launch-") as tmp:
@@ -107,6 +108,28 @@ class RunToolTests(unittest.TestCase):
             for call in popen.call_args_list:
                 self.assertIn("rarest", call.args[0])
                 self.assertEqual(call.args[0][-2:], ["192.0.2.1", "6100"])
+
+    def test_launcher_stops_children_after_timeout(self) -> None:
+        class HangingProcess:
+            def __init__(self):
+                self.stopped = False
+            def poll(self):
+                return 1 if self.stopped else None
+            def wait(self, timeout=None):
+                if not self.stopped:
+                    raise subprocess.TimeoutExpired("peer", timeout)
+                return 1
+            def terminate(self):
+                self.stopped = True
+            def kill(self):
+                self.stopped = True
+        processes = [HangingProcess() for _ in range(4)]
+        with tempfile.TemporaryDirectory(prefix="hw6-launch-timeout-") as tmp:
+            path = Path(tmp) / "A.json"
+            path.write_text(json.dumps(sample_env()), encoding="utf-8")
+            with patch("tools.launch_peers.subprocess.Popen", side_effect=processes):
+                self.assertEqual(launch_main(["--env", str(path), "127.0.0.1", "6100"]), 1)
+        self.assertTrue(all(p.stopped for p in processes))
 
     def test_collect_run_saves_only_checked_record_files(self) -> None:
         """공식 검사 뒤 로그·report·verify·bitmap/lost만 새 Run에 보관한다."""
